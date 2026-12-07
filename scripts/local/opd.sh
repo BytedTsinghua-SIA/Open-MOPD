@@ -68,6 +68,7 @@ cmd=(
     "actor_rollout_ref.rollout.max_model_len=$((MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH))"
     "reward_model.enable=True"
     "reward_model.model.path=${REWARD_MODEL_PATH}"
+    "reward_model.model.input_tokenizer=null"
     "trainer.n_gpus_per_node=${LOCAL_GPUS}"
     "trainer.nnodes=${LOCAL_NODES}"
     "trainer.total_epochs=${TOTAL_EPOCHS}"

@@ -2477,37 +2477,48 @@ class RewardModelWorker(Worker, DistProfilerExtension):
         return DataProto.from_dict(rm_inputs)
 
     def _switch_chat_template_token_level(self, data: DataProto):
-        """Re-tokenize with the RM's chat template while preserving token-level alignment.
+        """Re-tokenize prompts with the RM's chat template while preserving token-level alignment.
 
-        Unlike _switch_chat_template (which uses right-padding for sequence-level RM),
-        this function uses LEFT-padding so that the response stays at the end of the
-        sequence. This ensures that `[-response_length-1:-1]` correctly targets the
-        response positions for token-level distillation (student_top_k_ids alignment).
+        Unlike _switch_chat_template (which right-pads the full sequence for sequence-level RM),
+        this method left-pads ONLY the re-templated prompt to ``prompt_max_length`` and
+        concatenates the actor's original right-padded response tokens and attention mask:
+
+            [ PAD ... PAD, prompt_0 ... prompt_{Lp-1} | resp_0 ... resp_{Lr-1}, PAD ... PAD ]
+            |<---------- prompt_max_length ---------->|<--------- response_length --------->|
+
+        This preserves the verl invariant that ``resp_0`` starts at index ``-response_length``
+        (predicted by the last valid prompt token at ``-response_length - 1``), so slicing
+        ``[:, -response_length - 1 : -1]`` stays 1-to-1 aligned with ``responses``,
+        ``old_log_probs``, ``response_mask``, and ``student_top_k_ids`` regardless of valid
+        response length, for both ``use_remove_padding=True`` and ``use_remove_padding=False``.
 
         Requirements: actor and reward model must share the same vocabulary.
         """
         src_max_length = data.batch["attention_mask"].shape[-1]
-
-        src_tokenizer = self.input_tokenizer
         target_tokenizer = self.tokenizer
 
-        is_debug = (self.rank == 0)  # only print on rank 0
+        responses = data.batch["responses"]
+        response_length = responses.shape[-1]
+        orig_response_attention_mask = data.batch["attention_mask"][:, -response_length:]
 
-        if is_debug:
-            print(f"\n{'='*80}")
-            print(f"[DEBUG _switch_chat_template_token_level] START")
-            print(f"  src_tokenizer: {type(src_tokenizer).__name__}, vocab_size={src_tokenizer.vocab_size}")
-            print(f"  target_tokenizer: {type(target_tokenizer).__name__}, vocab_size={target_tokenizer.vocab_size}")
-            print(f"  src_max_length={src_max_length}")
-            print(f"  batch_size={data.batch.batch_size[0]}")
-            print(f"  original input_ids shape: {data.batch['input_ids'].shape}")
-            print(f"  original attention_mask shape: {data.batch['attention_mask'].shape}")
-            print(f"  original responses shape: {data.batch['responses'].shape}")
-            print(f"{'='*80}")
+        max_length = self.config.get("max_length", src_max_length)
+        if max_length is None:
+            max_length = src_max_length
+        prompt_max_length = max_length - response_length
+        if prompt_max_length <= 0:
+            raise ValueError(
+                f"reward_model max_length ({max_length}) must be greater than response_length ({response_length})"
+            )
 
-        rm_input_ids = []
-        rm_attention_mask = []
-        rm_responses = []
+        pad_token_id = (
+            target_tokenizer.pad_token_id
+            if target_tokenizer.pad_token_id is not None
+            else target_tokenizer.eos_token_id
+        )
+        truncation = self.config.get("truncation", "left")
+
+        rm_prompt_ids = []
+        rm_prompt_attention_mask = []
 
         for i in range(data.batch.batch_size[0]):
             if not isinstance(data.non_tensor_batch["raw_prompt"][i], list | np.ndarray):
@@ -2515,140 +2526,35 @@ class RewardModelWorker(Worker, DistProfilerExtension):
                     f"raw_prompt must be a list or numpy array, got {type(data.non_tensor_batch['raw_prompt'][i])}"
                 )
 
-            # extract raw prompt
             chat: list = list(data.non_tensor_batch["raw_prompt"][i])
-
-            # extract response
-            response_ids = data.batch["responses"][i]
-            response_length = response_ids.shape[-1]
-            valid_response_length = data.batch["attention_mask"][i][-response_length:].sum()
-            valid_response_ids = response_ids[:valid_response_length]
-
-            # decode using the actor's tokenizer
-            response = src_tokenizer.decode(valid_response_ids)
-            # remove bos and eos
-            if src_tokenizer.eos_token:
-                response = response.replace(src_tokenizer.eos_token, "")
-
-            if is_debug and i == 0:
-                print(f"\n[DEBUG sample 0] --- Response decode/re-encode ---")
-                print(f"  original response_ids shape: {response_ids.shape}")
-                print(f"  response_length (padded): {response_length}")
-                print(f"  valid_response_length: {valid_response_length}")
-                print(f"  original response_ids (first 20): {valid_response_ids[:20].tolist()}")
-                print(f"  decoded response (first 200 chars): {response[:200]}")
-
-            chat.append({"role": "assistant", "content": response})
-
             prompt_with_chat_template = target_tokenizer.apply_chat_template(
-                chat, add_generation_prompt=False, tokenize=False
+                chat, add_generation_prompt=True, tokenize=False
             )
-
-            if is_debug and i == 0:
-                print(f"  chat template applied (first 300 chars): {prompt_with_chat_template[:300]}")
-                print(f"  chat template applied (last 200 chars): {prompt_with_chat_template[-200:]}")
-
-            max_length = self.config.get("max_length", src_max_length)
-            if max_length is None:
-                max_length = src_max_length
-
-            model_inputs = target_tokenizer(prompt_with_chat_template, return_tensors="pt", add_special_tokens=False)
-
-            if is_debug and i == 0:
-                raw_len = model_inputs["input_ids"].shape[-1]
-                print(f"  re-tokenized length (before pad/trunc): {raw_len}")
-                print(f"  max_length for postprocess: {max_length}")
-
-            input_ids, attention_mask = verl_F.postprocess_data(
-                input_ids=model_inputs["input_ids"],
-                attention_mask=model_inputs["attention_mask"],
-                max_length=max_length,
-                pad_token_id=target_tokenizer.pad_token_id,
-                left_pad=True,  # LEFT padding to keep response at end
-                truncation=self.config.get("truncation", "left"),  # truncate prompt from left if needed
+            prompt_inputs = target_tokenizer(
+                prompt_with_chat_template, return_tensors="pt", add_special_tokens=False
             )
+            prompt_ids, prompt_attention_mask = verl_F.postprocess_data(
+                input_ids=prompt_inputs["input_ids"],
+                attention_mask=prompt_inputs["attention_mask"],
+                max_length=prompt_max_length,
+                pad_token_id=pad_token_id,
+                left_pad=True,
+                truncation=truncation,
+            )
+            rm_prompt_ids.append(prompt_ids)
+            rm_prompt_attention_mask.append(prompt_attention_mask)
 
-            if is_debug and i == 0:
-                content_len = attention_mask.sum().item()
-                pad_len = max_length - content_len
-                # find where content starts (first non-pad position)
-                first_content_pos = (attention_mask.squeeze(0) == 1).nonzero(as_tuple=True)[0]
-                first_pos = first_content_pos[0].item() if len(first_content_pos) > 0 else -1
-                last_pos = first_content_pos[-1].item() if len(first_content_pos) > 0 else -1
-                print(f"  after postprocess: input_ids shape={input_ids.shape}")
-                print(f"  content_len={content_len}, pad_len={pad_len}")
-                print(f"  content range: [{first_pos}, {last_pos}]")
-                print(f"  last 10 input_ids: {input_ids.squeeze(0)[-10:].tolist()}")
-                print(f"  last 10 attn_mask: {attention_mask.squeeze(0)[-10:].tolist()}")
+        rm_prompt_ids = torch.cat(rm_prompt_ids, dim=0).to(device=responses.device, dtype=responses.dtype)
+        rm_prompt_attention_mask = torch.cat(rm_prompt_attention_mask, dim=0).to(
+            device=orig_response_attention_mask.device, dtype=orig_response_attention_mask.dtype
+        )
 
-            rm_input_ids.append(input_ids)
-            rm_attention_mask.append(attention_mask)
+        # Keep valid response tokens untouched; normalize padded response slots to target pad_token_id.
+        rm_responses = responses.masked_fill(orig_response_attention_mask == 0, pad_token_id)
 
-            # Re-tokenize the response alone with the target tokenizer to get correct response_ids
-            response_inputs = target_tokenizer(response, return_tensors="pt", add_special_tokens=False)
-            new_response_ids = response_inputs["input_ids"].squeeze(0)  # (new_resp_len,)
-
-            if is_debug and i == 0:
-                print(f"\n[DEBUG sample 0] --- Response re-tokenization ---")
-                print(f"  new_response_ids length: {new_response_ids.shape[0]}")
-                print(f"  original valid_response_length: {valid_response_length}")
-                print(f"  target response_length (padded): {response_length}")
-                print(f"  new_response_ids (first 20): {new_response_ids[:20].tolist()}")
-                print(f"  orig valid_response_ids (first 20): {valid_response_ids[:20].tolist()}")
-                # Check token-by-token match
-                min_len = min(new_response_ids.shape[0], valid_response_ids.shape[0])
-                match_count = (new_response_ids[:min_len] == valid_response_ids[:min_len].cpu()).sum().item()
-                print(f"  token match in first {min_len} tokens: {match_count}/{min_len}")
-                if match_count < min_len:
-                    # Find first mismatch
-                    for j in range(min_len):
-                        if new_response_ids[j] != valid_response_ids[j].cpu():
-                            print(f"  FIRST MISMATCH at pos {j}: new={new_response_ids[j].item()} "
-                                  f"('{target_tokenizer.decode([new_response_ids[j].item()])}') vs "
-                                  f"orig={valid_response_ids[j].item()} "
-                                  f"('{src_tokenizer.decode([valid_response_ids[j].item()])}')")
-                            break
-
-            # Pad/truncate to match original response_length for alignment
-            if new_response_ids.shape[0] >= response_length:
-                if is_debug and i == 0:
-                    print(f"  -> TRUNCATING new_response_ids from {new_response_ids.shape[0]} to {response_length}")
-                # truncate to original response_length
-                new_response_ids = new_response_ids[:response_length]
-            else:
-                pad_size = response_length - new_response_ids.shape[0]
-                if is_debug and i == 0:
-                    print(f"  -> PADDING new_response_ids from {new_response_ids.shape[0]} by {pad_size} to {response_length}")
-                # right-pad with pad_token_id
-                new_response_ids = torch.cat([
-                    new_response_ids,
-                    torch.full((pad_size,), target_tokenizer.pad_token_id, dtype=new_response_ids.dtype)
-                ])
-            rm_responses.append(new_response_ids.unsqueeze(0))
-
-        rm_input_ids = torch.cat(rm_input_ids, dim=0)
-        rm_attention_mask = torch.cat(rm_attention_mask, dim=0)
-        rm_responses = torch.cat(rm_responses, dim=0)
-
+        rm_input_ids = torch.cat([rm_prompt_ids, rm_responses], dim=-1)
+        rm_attention_mask = torch.cat([rm_prompt_attention_mask, orig_response_attention_mask], dim=-1)
         rm_position_ids = compute_position_id_with_mask(rm_attention_mask)
-
-        if is_debug:
-            print(f"\n[DEBUG _switch_chat_template_token_level] FINAL SHAPES:")
-            print(f"  rm_input_ids: {rm_input_ids.shape}")
-            print(f"  rm_attention_mask: {rm_attention_mask.shape}")
-            print(f"  rm_position_ids: {rm_position_ids.shape}")
-            print(f"  rm_responses: {rm_responses.shape}")
-            # Verify response is at the end for first sample
-            resp_len = rm_responses.shape[-1]
-            last_tokens = rm_input_ids[0, -resp_len:].tolist()
-            resp_tokens = rm_responses[0].tolist()
-            # Check how many of the last resp_len tokens in input_ids match responses
-            match = sum(1 for a, b in zip(last_tokens, resp_tokens) if a == b)
-            print(f"  response_length={resp_len}")
-            print(f"  last {resp_len} input_ids tokens vs rm_responses match: {match}/{resp_len}")
-            print(f"  last 10 of input_ids[0]: {rm_input_ids[0, -10:].tolist()}")
-            print(f"  last 10 of rm_responses[0]: {rm_responses[0, -10:].tolist()}")
-            print(f"{'='*80}\n")
 
         rm_inputs = {
             "input_ids": rm_input_ids,
@@ -2690,7 +2596,10 @@ class RewardModelWorker(Worker, DistProfilerExtension):
 
         if self._do_switch_chat_template:
             if self.rank == 0:
-                print(f"Chat template switching is ENABLED (token-level aligned, left-padded).")
+                print(
+                    "Chat template switching is ENABLED "
+                    "(token-level aligned: left-padded prompt, right-padded response)."
+                )
             rm_data = self._switch_chat_template_token_level(data)
         else:
             rm_inputs = {

@@ -89,6 +89,7 @@ cmd=(
     "actor_rollout_ref.rollout.max_model_len=$((MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH))"
     "reward_model.enable=True"
     "reward_model.model.path=${first_teacher}"
+    "reward_model.model.input_tokenizer=null"
     "+mt_opd.teacher_domains=${domain_list}"
     "+mt_opd.n_additional_teachers=$((teacher_count - 1))"
     "trainer.n_gpus_per_node=${LOCAL_GPUS}"
