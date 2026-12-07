@@ -142,3 +142,48 @@ def test_run_mode_executes_with_local_paths_and_fake_binaries(tmp_path: Path) ->
         "math,code",
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_opd_and_mt_opd_disable_chat_template_switch_by_default(tmp_path: Path) -> None:
+    model = tmp_path / "model"
+    teacher = tmp_path / "teacher"
+    train = tmp_path / "train.parquet"
+    val = tmp_path / "val.parquet"
+    model.mkdir()
+    teacher.mkdir()
+    train.touch()
+    val.touch()
+
+    base = (
+        "--model",
+        str(model),
+        "--train",
+        str(train),
+        "--val",
+        str(val),
+        "--output",
+        str(tmp_path / "output"),
+        "--python",
+        "/bin/echo",
+        "--torchrun",
+        "/bin/echo",
+        "--dry-run",
+    )
+
+    opd_result = _run("opd", *base, "--teacher", str(teacher))
+    assert opd_result.returncode == 0, opd_result.stderr
+    assert "reward_model.model.input_tokenizer=null" in opd_result.stdout
+
+    mt_opd_result = _run(
+        "mt_opd",
+        *base,
+        "--teacher",
+        str(teacher),
+        "--teacher",
+        str(teacher),
+        "--domains",
+        "math,code",
+    )
+    assert mt_opd_result.returncode == 0, mt_opd_result.stderr
+    assert "reward_model.model.input_tokenizer=null" in mt_opd_result.stdout
+    assert "+mt_reward_model_1.model.input_tokenizer=null" in mt_opd_result.stdout
